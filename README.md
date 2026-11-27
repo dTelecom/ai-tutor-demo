@@ -1,6 +1,6 @@
 # AI Tutor Demo
 
-The SDK versions pinned in this tested demo are application dependencies, not a claim to be npm latest. The tutor uses Supertonic, complete-document SSML through its adapter and provisional transcript display. Watermark remains independently opt-in. For separate translation/file transcription/WAV/vision/moderation APIs, see the [current gateway SDK](https://github.com/dTelecom/x402-client) and [API contracts](https://x402.dtelecom.org/docs.md).
+The tutor uses Supertonic, complete-document SSML through its adapter and provisional transcript display. Watermark remains independently opt-in. For separate translation/file transcription/WAV/vision/moderation APIs, see the [current gateway SDK](https://github.com/dTelecom/x402-client) and [API contracts](https://x402.dtelecom.org/docs.md).
 
 AI-powered language tutor built with [dTelecom](https://dtelecom.org) voice agents. Students join a real-time voice session and practice conversational skills with an AI tutor.
 
@@ -90,8 +90,6 @@ Apache-2.0
 
 Requires agents-js 0.5.0, x402-client 0.4.0 and server-sdk-node 0.2.6 (the lockfile
 pins these registry releases). The TTS server must advertise `dtelecom-ssml-v1`.
-The M4 release of 2026-10-22 enables this profile. No local SDK copies or npm
-patches are needed after installing the published dependencies.
 
 The LLM streams structured language segments. Each ready sentence is converted
 to one escaped `<speak>` document, using Supertonic F1 across English and the
