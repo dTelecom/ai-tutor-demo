@@ -1,112 +1,67 @@
-# AI Tutor Demo
+# AI Tutor
 
-The tutor uses Supertonic, complete-document SSML through its adapter and provisional transcript display. Watermark remains independently opt-in. For separate translation/file transcription/WAV/vision/moderation APIs, see the [current gateway SDK](https://github.com/dTelecom/x402-client) and [API contracts](https://x402.dtelecom.org/docs.md).
+[Try a voice lesson](https://ai-tutor-demo.dtelecom.org/)
 
-AI-powered language tutor built with [dTelecom](https://dtelecom.org) voice agents. Students join a real-time voice session and practice conversational skills with an AI tutor.
+Choose a language to practice and a second language for explanations. Tessa teaches greetings, ordering at a café, and asking for directions in short spoken exercises. The tutor uses dTelecom for the room, recognition and speech synthesis. OpenRouter supplies the language model. A server-side wallet pays for usage through the x402 gateway. Students need a browser and a microphone.
 
-Built with:
-- **[@dtelecom/agents-js](https://github.com/dTelecom/agents-js)** — voice agent SDK (STT + LLM + TTS pipeline)
-- **Next.js 16** — app router + API routes
-- **dTelecom STT** — streaming partials, authoritative finals and Smart Turn
-- **OpenRouter** — LLM (`openai/gpt-6-luna` by default)
-- **dTelecom Supertonic F1** — English, Spanish and Japanese speech through complete-request SSML
-- Deepgram and Cartesia remain explicit alternative providers.
-
-## Deploy to Railway
-
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/y2xtQc?referralCode=DaZ4Xt)
-
-### Required environment variables
-
-| Variable | Description |
-|---|---|
-| `WALLET_PRIVATE_KEY` | Wallet used to purchase dTelecom gateway sessions |
-| `GATEWAY_URL` | `https://x402.dtelecom.org` |
-| `OPENROUTER_API_KEY` | OpenRouter API key ([openrouter.ai](https://openrouter.ai)) |
-
-
-### Optional
-
-| Variable | Default | Description |
-|---|---|---|
-| `LLM_MODEL` | `openai/gpt-6-luna` | OpenRouter model ID; Luna uses explicit reasoning `none` and omits temperature |
-| `STT_PROVIDER` | `dtelecom` | `deepgram` is also supported with `DEEPGRAM_API_KEY` |
-| `TTS_PROVIDER` | `dtelecom` | `deepgram` or `cartesia` require their own API key |
-| `API_KEY` / `API_SECRET` | unset | Optional direct WebRTC credentials; dTelecom speech still needs gateway credentials |
-| `CARTESIA_VOICE_ID` | `a0e99841-...` | Cartesia voice ID |
-
-## Deploy to a server (Docker + SSL)
-
-Requires a VPS with Docker installed and a domain pointing to it.
-
-```bash
-# 1. Clone & configure
-git clone https://github.com/dTelecom/ai-tutor-demo.git
-cd ai-tutor-demo
-cp .env.example .env
-# Fill in your API keys in .env
-
-# 2. Set your domain in nginx.conf
-sed -i 's/YOUR_DOMAIN/yourdomain.com/g' nginx.conf
-
-# 3. Get SSL certificate
-# Temporarily comment out the HTTPS server block in nginx.conf, then:
-docker compose up -d nginx
-docker compose run --rm certbot certonly --webroot -w /var/www/certbot -d yourdomain.com
-# Uncomment the HTTPS server block back
-
-# 4. Start everything
-docker compose up -d
-
-# 5. Auto-renew SSL (add to crontab -e)
-# 0 3 * * 1 cd /path/to/ai-tutor-demo && docker compose run --rm certbot renew && docker compose exec nginx nginx -s reload
-```
+The practice and explanation languages are English, Spanish, Japanese, French, German, Italian and Portuguese. Beginner lessons unlock in order. Progress is saved in the student's browser. The tutor uses bilingual SSML to pronounce vocabulary and switches recognition to the target language for repetition. For a starter that uses a dTelecom Cloud API key, see the [Python voice-agent starter](https://github.com/dTelecom/dtelecom-voice-agent-starter).
 
 ## Run locally
 
-```bash
-# 1. Clone
-git clone https://github.com/dTelecom/ai-tutor-demo.git
-cd ai-tutor-demo
+Use Node.js 22.14 or later with npm. Install the dependencies from the lockfile.
 
-# 2. Install
-npm install
-
-# 3. Configure
+```sh
 cp .env.example .env
-# Fill in your API keys in .env
-
-# 4. Run
-npm run dev
+chmod 600 .env
+npm ci
 ```
 
-Open [http://localhost:3001](http://localhost:3001), pick a lesson, and start talking.
+Set the following in `.env`.
+
+| Variable | Purpose |
+| --- | --- |
+| `WALLET_PRIVATE_KEY` | Server-side EVM key for the gateway account. Fund a dedicated wallet with native USDC on Base for automatic top-ups, or provision its gateway balance in advance. |
+| `OPENROUTER_API_KEY` | Server-side key for the tutor's language model. OpenRouter bills LLM usage separately. |
+| `GATEWAY_URL` | Defaults to `https://x402.dtelecom.org`. |
+| `LLM_MODEL` | Optional OpenRouter model override. Defaults to `openai/gpt-6-luna`. |
+| `TUTOR_AUTO_TOP_UP` | Defaults to `true`. A new or underfunded gateway account can purchase $1 of credits when a lesson starts. Set to `false` to use existing credits only. |
+| `MEMORY_DB_PATH` | Optional path to the agent's SQLite memory database. Defaults to `./data/memory.db`. |
+
+Run `npm run dev`, open [localhost:3001](http://localhost:3001), choose a lesson and allow microphone access. Each lesson starts its own worker. The server passes the worker time-limited room and speech grants and keeps the wallet key in the web process.
+
+## Deploy manually with Docker
+
+Configure `.env` on the Docker host. The Compose service listens on `127.0.0.1:3000`. Configure the host's HTTPS reverse proxy to send the tutor hostname to that address. The public site needs HTTPS for browser microphone access.
+
+From the checked-out revision, build and start a tagged image:
+
+```sh
+export TUTOR_IMAGE="dtelecom-ai-tutor:$(git rev-parse --short HEAD)"
+docker compose build app
+docker compose up -d --no-build app
+docker compose logs --tail=50 app
+```
+
+For an update, record the running image with `docker inspect --format '{{.Config.Image}}' "$(docker compose ps -q app)"`, check out the desired revision and repeat the build and start commands. To roll back, set `TUTOR_IMAGE` to that previous local tag and run `docker compose up -d --no-build app`. The Compose volume mounted at `/app/data` persists across container replacement. Keep the same Compose project name to reuse it.
+
+After an update, open the hosted tutor, start a lesson, hear the greeting, speak, and leave after receiving a reply. The web page can load even if the worker cannot join or the wallet needs funding.
+
+## Payments and retries
+
+The browser requests microphone permission before requesting a paid session. A start request ID lets a retry reuse the same room. The server records start attempts and pending purchases in `data/tutor-starts.db` on the persistent volume. If a payment acknowledgement is lost, check the [gateway account and payment records](https://x402.dtelecom.org/docs.md) before authorizing another purchase. A funded gateway balance remains usable while a purchase is awaiting reconciliation.
+
+## Development
+
+```sh
+npm run typecheck
+npm test
+npm run build
+```
+
+The session route issues the x402 room and speech grants. The worker in `agent/tutor-agent.ts` joins the room, listens for student speech, and sends audio and transcript updates back to the browser. Lesson content and objectives are in `lessons/` and `lib/languages.ts`.
+
+[Agent SDK](https://github.com/dTelecom/agents-js) · [x402 client](https://github.com/dTelecom/x402-client) · [Speech languages and voices](https://docs.dtelecom.org/ai/languages-and-voices/)
 
 ## License
 
 Apache-2.0
-
-## Current speech path
-
-Requires agents-js 0.5.0, x402-client 0.4.0 and server-sdk-node 0.2.6 (the lockfile
-pins these registry releases). The TTS server must advertise `dtelecom-ssml-v1`.
-
-The LLM streams structured language segments. Each ready sentence is converted
-to one escaped `<speak>` document, using Supertonic F1 across English and the
-lesson language. Word detection still catches untagged foreign words. The server
-handles `<lang>` pronunciation; the old automatic 200 ms switch pause is gone.
-Unknown language routes are rejected, spoken XML is escaped, and lesson result
-markers are not spoken. The adapter preserves sequential playback, cancellation
-and socket cleanup. Student repetition still switches STT to forced-language
-Whisper, then returns to automatic recognition after the student's final result.
-
-The chat shows one temporary **You · Listening…** hypothesis. Revisions replace
-that line, **Finishing…** retains it while awaiting the final, and the final
-replaces it with a normal chat entry. Discard/reconfiguration removes the draft;
-late revisions cannot restore a completed/discarded utterance. Partials never
-create LLM turns or saved transcript entries. Logs include `STT ready`,
-`STT partial` (utterance/revision) and `STT partial end`.
-
-Existing deployments with an explicit old `LLM_MODEL` must update that variable
-to `openai/gpt-6-luna` (or remove it to use the new default). Provider selections
-stored in the browser remain respected. Select dTelecom STT/TTS to use this path.

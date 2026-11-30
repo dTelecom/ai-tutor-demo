@@ -1,6 +1,8 @@
 services:
   app:
+    image: ${TUTOR_IMAGE:-dtelecom-ai-tutor:local}
     build: .
+    init: true
     restart: unless-stopped
     env_file: .env
     ports:

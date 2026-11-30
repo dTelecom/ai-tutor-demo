@@ -1,388 +1,180 @@
-/**
- * Standalone tutor agent process.
- *
- * Reads from environment:
- *   AGENT_ROOM             — room name to join
- *   AGENT_LANGUAGE          — language id (es, ja)
- *   AGENT_SYSTEM_PROMPT     — full system prompt for the LLM
- *   AGENT_GREETING          — greeting spoken when student joins
- *   AGENT_LESSON_DURATION   — lesson duration in seconds (default: 900)
- *   API_KEY / API_SECRET    — dTelecom WebRTC credentials (legacy mode)
- *   AGENT_TOKEN / AGENT_WS_URL — x402 WebRTC token (x402 mode)
- *   AGENT_STT_URL / AGENT_STT_TOKEN — x402 dTelecom STT session
- *   AGENT_TTS_URL / AGENT_TTS_TOKEN — x402 dTelecom TTS session
- *   DEEPGRAM_API_KEY
- *   OPENROUTER_API_KEY
- *   CARTESIA_API_KEY          — required when TTS_PROVIDER=cartesia
- *   STT_PROVIDER              — 'dtelecom' (default) or 'deepgram'
- *   TTS_PROVIDER              — 'dtelecom' (default) or 'deepgram' or 'cartesia'
- *   LLM_MODEL               — OpenRouter model (default: openai/gpt-6-luna)
- */
-
+/** A single lesson worker, started by the session route with its own x402 grants. */
 import { VoiceAgent } from '@dtelecom/agents-js';
-import { DeepgramSTT, OpenRouterLLM, CartesiaTTS, DeepgramTTS, DtelecomSTT, DtelecomTTS } from '@dtelecom/agents-js/providers';
-import type { STTPlugin, TTSPlugin } from '@dtelecom/agents-js';
-import { LangDetectTTS } from './lang-detect-tts';
+import { DtelecomSTT, DtelecomTTS, OpenRouterLLM } from '@dtelecom/agents-js/providers';
+import { getLanguage } from '../lib/languages';
 import { TutorSSMLTTS } from './ssml-tts';
 import { tutorLLMSettings, tutorVoices } from './speech-config';
+import { renewSpeechKey } from './speech-keys';
 
-const PASS_MARKER = /\[PASS\]/i;
-const FAIL_MARKER = /\[FAIL\]/i;
+const RESULT_MARKER = /\[(PASS|FAIL)\]/i;
 
-function createSTT(language: string): STTPlugin {
-  const provider = process.env.STT_PROVIDER || 'dtelecom';
-
-  if (provider === 'dtelecom') {
-    return new DtelecomSTT({
-      serverUrl: process.env.AGENT_STT_URL!,
-      sessionKey: process.env.AGENT_STT_TOKEN!,
-      language: 'auto',
-      partials: true,
-      smartTurn: true,
-    });
-  }
-
-  return new DeepgramSTT({
-    apiKey: process.env.DEEPGRAM_API_KEY!,
-    language: 'multi',
-    endpointing: 100,
-  });
-}
-
-function createTTS(language: string, onTargetLanguage: () => void): TTSPlugin {
-  const provider = process.env.TTS_PROVIDER || 'dtelecom';
-
-  if (provider === 'cartesia') {
-    return new CartesiaTTS({
-      apiKey: process.env.CARTESIA_API_KEY!,
-      voiceId: process.env.CARTESIA_VOICE_ID || '6ccbfb76-1fc6-48f7-b71d-91ac6298247b',
-    });
-  }
-
-  if (provider === 'dtelecom') {
-    const targetLanguage = language === 'ja' ? 'ja' : 'es';
-    const inner = new DtelecomTTS({
-      serverUrl: process.env.AGENT_TTS_URL!,
-      sessionKey: process.env.AGENT_TTS_TOKEN!,
-      voices: tutorVoices(targetLanguage),
-    });
-
-    return new TutorSSMLTTS(inner, targetLanguage, onTargetLanguage);
-  }
-
-  // Deepgram multi-language: pick models based on lesson language
-  const ttsModels: Record<string, string> = language === 'ja'
-    ? { en: 'aura-2-thalia-en', ja: 'aura-2-izanami-ja' }
-    : { en: 'aura-2-thalia-en', es: 'aura-2-celeste-es' };
-
-  const inner = new DeepgramTTS({
-    apiKey: process.env.DEEPGRAM_API_KEY!,
-    model: ttsModels,
-  });
-
-  // Wrap with language detection to catch foreign words the LLM missed tagging
-  const targetLangs = language === 'ja' ? ['ja'] : ['es'];
-  return new LangDetectTTS(inner, targetLangs);
+function required(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`Missing ${name}`);
+  return value;
 }
 
 async function main() {
-  const room = process.env.AGENT_ROOM;
-  const language = process.env.AGENT_LANGUAGE || 'es';
-  const baseInstructions = process.env.AGENT_SYSTEM_PROMPT;
-  const greeting = process.env.AGENT_GREETING;
-  const lessonDuration = parseInt(process.env.AGENT_LESSON_DURATION || '900', 10);
-
-  // WebRTC: x402 token or legacy API_KEY/API_SECRET
-  const agentToken = process.env.AGENT_TOKEN;
-  const agentWsUrl = process.env.AGENT_WS_URL;
-  const apiKey = process.env.API_KEY;
-  const apiSecret = process.env.API_SECRET;
-
-  if (!room) {
-    console.error('AGENT_ROOM is required');
-    process.exit(1);
+  const room = required('AGENT_ROOM');
+  const target = getLanguage(required('AGENT_LANGUAGE'));
+  const explanation = getLanguage(required('AGENT_EXPLANATION_LANGUAGE'));
+  if (!target || !explanation || target.id === explanation.id) throw new Error('Invalid tutor language pair');
+  const learner = required('AGENT_STUDENT_IDENTITY');
+  const baseInstructions = required('AGENT_SYSTEM_PROMPT');
+  const greeting = required('AGENT_GREETING');
+  const lessonDuration = Number(required('AGENT_LESSON_DURATION'));
+  if (!Number.isInteger(lessonDuration) || lessonDuration <= 0) throw new Error('Invalid lesson duration');
+  const fallbackUrls: unknown = JSON.parse(process.env.AGENT_FALLBACK_URLS || '[]');
+  if (!Array.isArray(fallbackUrls) || !fallbackUrls.every(url => typeof url === 'string')) {
+    throw new Error('Invalid fallback URLs');
   }
-  if (!agentToken && (!apiKey || !apiSecret)) {
-    console.error('Either AGENT_TOKEN+AGENT_WS_URL or API_KEY+API_SECRET are required');
-    process.exit(1);
-  }
-  if (!baseInstructions) {
-    console.error('AGENT_SYSTEM_PROMPT is required');
-    process.exit(1);
-  }
-  if (!greeting) {
-    console.error('AGENT_GREETING is required');
-    process.exit(1);
-  }
-
-  // Build language enum from TTS model map
-  const langEnum = language === 'ja' ? ['en', 'ja'] : ['en', 'es'];
-
-  let expectTargetLang = false;
-
+  let expectRepetition = false;
+  let listeningForRepetition = false;
+  const tts = new DtelecomTTS({
+    serverUrl: required('AGENT_TTS_URL'), sessionKey: required('AGENT_TTS_TOKEN'),
+    getSessionKey: () => renewSpeechKey('tts'), defaultLanguage: explanation.id,
+    voices: tutorVoices(target.id, explanation.id),
+  });
   const agent = new VoiceAgent({
-    stt: createSTT(language),
+    stt: new DtelecomSTT({
+      serverUrl: required('AGENT_STT_URL'), sessionKey: required('AGENT_STT_TOKEN'),
+      getSessionKey: () => renewSpeechKey('stt'), language: explanation.id,
+      partials: true, smartTurn: true,
+    }),
     llm: new OpenRouterLLM({
-      apiKey: process.env.OPENROUTER_API_KEY!,
-      ...tutorLLMSettings(process.env.LLM_MODEL),
+      apiKey: required('OPENROUTER_API_KEY'), ...tutorLLMSettings(process.env.LLM_MODEL),
       responseFormat: {
-        type: 'json_schema',
-        json_schema: {
-          name: 'language_segments',
-          strict: true,
-          schema: {
-            type: 'object',
-            properties: {
-              segments: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    lang: { type: 'string', enum: langEnum },
-                    text: { type: 'string' },
-                  },
-                  required: ['lang', 'text'],
-                  additionalProperties: false,
-                },
+        type: 'json_schema', json_schema: {
+          name: 'language_segments', strict: true, schema: {
+            type: 'object', properties: { segments: {
+              type: 'array', items: {
+                type: 'object', properties: {
+                  lang: { type: 'string', enum: [explanation.id, target.id] }, text: { type: 'string' },
+                }, required: ['lang', 'text'], additionalProperties: false,
               },
-            },
-            required: ['segments'],
-            additionalProperties: false,
+            } }, required: ['segments'], additionalProperties: false,
           },
         },
       },
     }),
-    tts: createTTS(language, () => { expectTargetLang = true; }),
-    instructions: baseInstructions + `\n\nIMPORTANT — Voice routing format:
-Your response MUST be a JSON object with a "segments" array. Each segment has "lang" and "text".
-Each segment uses its language pronunciation — "${langEnum[0]}" = English voice, "${langEnum[1]}" = native ${language === 'ja' ? 'Japanese' : 'Spanish'} voice.
-
-CRITICAL: A ${language === 'ja' ? 'Japanese' : 'Spanish'} word in an "${langEnum[0]}" segment will be MISPRONOUNCED by the English voice. Every ${language === 'ja' ? 'Japanese' : 'Spanish'} word MUST be in its own "${langEnum[1]}" segment so it is pronounced correctly.
-
-Rules:
-- ALWAYS start with an "${langEnum[0]}" segment.
-- "${langEnum[0]}" segments MUST contain ONLY English words. NEVER put ${language === 'ja' ? 'Japanese' : 'Spanish'} words inside an "${langEnum[0]}" segment.
-- Every ${language === 'ja' ? 'Japanese' : 'Spanish'} word or phrase MUST be in a "${langEnum[1]}" segment — even if it's just one word.
-- Keep "${langEnum[1]}" segments SHORT: just the word/phrase being taught.
-- ALWAYS explain the meaning in English BEFORE or AFTER the "${langEnum[1]}" segment.
-- Do NOT echo back what the student just said in "${langEnum[1]}" — acknowledge in English instead.
-- NEVER return an empty segments array.
-
-CORRECT — "buenas tardes" pronounced by native voice:
-[{"lang":"en","text":"Now, in the afternoon, we say"},{"lang":"${langEnum[1]}","text":"buenas tardes"},{"lang":"en","text":"which means good afternoon. Can you try saying it?"}]
-
-WRONG — "buenas tardes" mispronounced by English voice:
-[{"lang":"en","text":"Now, in the afternoon, we say buenas tardes for good afternoon."}]`,
+    tts: new TutorSSMLTTS(tts, target.id, () => { expectRepetition = true; }, explanation.id),
+    instructions: baseInstructions + `\n\nTeach ${target.name}. Give all explanations, questions, hints and feedback in ${explanation.name}.
+Adapt the teaching notes and sample dialogue to these two languages even when the notes are written in English.
+Speak one or two short sentences at a time and wait for the learner. Deliver every reply as a JSON object containing a nonempty segments array.
+Set the lang of each explanation to "${explanation.id}" and the lang of every practice word or phrase to "${target.id}".
+Use the natural writing system of each language for its speech segments. Give a short demonstration before asking the learner to repeat.
+Preserve the literal [PASS] or [FAIL] result marker in your final assessment.`,
     maxContextTokens: 16000,
     memory: {
-      enabled: true,
-      dbPath: process.env.MEMORY_DB_PATH || './data/memory.db',
+      enabled: true, dbPath: process.env.MEMORY_DB_PATH || './data/memory.db',
       scope: process.env.AGENT_USER_ID || undefined,
     },
   });
-
-  // ── Data channel helpers ──────────────────────────────────────────────────
+  if (process.env.DUMP_AUDIO) agent.enableAudioDump(process.env.DUMP_AUDIO);
 
   function publish(topic: string, data: Record<string, unknown>) {
-    const agentRoom = agent.room;
-    if (!agentRoom) return;
     const payload = new TextEncoder().encode(JSON.stringify(data));
-    void agentRoom.localParticipant.publishData(payload, { topic }).catch((error) => {
-      console.warn(`[Tutor] Could not publish ${topic}:`, error);
-    });
+    return agent.room?.localParticipant.publishData(payload, { topic })
+      .catch(() => console.warn(`[Tutor] Could not deliver ${topic}`));
+  }
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let joinTimeout: ReturnType<typeof setTimeout> | undefined;
+  let stopping = false;
+  let greeted = false;
+  let outcome: 'pass' | 'fail' | undefined;
+  function clearTimers() {
+    clearInterval(timer);
+    clearTimeout(joinTimeout);
+  }
+  async function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    clearTimers();
+    try { await agent.stop(); }
+    finally { process.exit(0); }
   }
 
-  function publishTranscript(text: string, isAgent: boolean, isInterim = false, metadata: Record<string, unknown> = {}) {
-    publish('transcript', { text, isAgent, isInterim, ...metadata });
-  }
-
-  // ── Audio dump ────────────────────────────────────────────────────────────
-
-  if (process.env.DUMP_AUDIO) {
-    agent.enableAudioDump(process.env.DUMP_AUDIO);
-    console.log(`Audio dump enabled → ${process.env.DUMP_AUDIO}`);
-  }
-
-  // ── Lesson timer ──────────────────────────────────────────────────────────
-
-  let lessonStartTime = 0;
-  let timerInterval: ReturnType<typeof setInterval> | null = null;
-  let lessonEnded = false;
-
-  function getTimeRemaining(): number {
-    if (!lessonStartTime) return lessonDuration;
-    const elapsed = Math.floor((Date.now() - lessonStartTime) / 1000);
-    return Math.max(0, lessonDuration - elapsed);
-  }
-
-  function startTimer() {
-    lessonStartTime = Date.now();
-    publish('timer', { remaining: lessonDuration });
-
-    timerInterval = setInterval(() => {
-      const remaining = getTimeRemaining();
-      publish('timer', { remaining });
-
-      if (remaining <= 0 && !lessonEnded) {
-        stopTimer();
-      }
-    }, 10_000); // every 10 seconds
-  }
-
-  function stopTimer() {
-    if (timerInterval) {
-      clearInterval(timerInterval);
-      timerInterval = null;
-    }
-  }
-
-  // ── [PASS]/[FAIL] parsing ─────────────────────────────────────────────────
-
-  function publishResult(result: 'pass' | 'fail') {
-    if (lessonEnded) return;
-    lessonEnded = true;
-    stopTimer();
-    publish('lesson-result', { result });
-    console.log(`Lesson result: ${result.toUpperCase()}`);
-  }
-
-  // ── STT language switching ────────────────────────────────────────────────
-  // When the agent speaks in the target language, switch STT to that language
-  // with forced Whisper so the student's repetition is transcribed accurately.
-  // After the student responds, switch back to Parakeet auto-detect (fast).
-
-  const targetLangTag = new RegExp(`<lang\\s+xml:lang="${language === 'ja' ? 'ja' : 'es'}"`);
-  // ── Event handlers ────────────────────────────────────────────────────────
-
-  agent.on('transcription', (result) => {
+  agent.on('transcription', result => {
     if (result.isFinal && result.text.trim()) {
-      console.log(`[Student] ${result.text}`);
-      publishTranscript(result.text, false, false, { utteranceId: result.utteranceId, speaker: result.speaker });
-
-      // After student speaks, switch back to Parakeet auto-detect
-      if (expectTargetLang) {
-        expectTargetLang = false;
-        agent.setSTTLanguage('auto');
+      void publish('transcript', { text: result.text, isAgent: false, utteranceId: result.utteranceId, speaker: result.speaker });
+      expectRepetition = false;
+      if (listeningForRepetition) {
+        listeningForRepetition = false;
+        agent.setSTTLanguage(explanation.id);
       }
     } else if (!result.isFinal && !result.provisional) {
-      // Publish interim (including empty from VAD speech_start) so frontend shows activity
-      publishTranscript(result.text || '', false, true);
+      void publish('transcript', { text: result.text || '', isAgent: false, isInterim: true });
     }
   });
-
-  agent.on('stt_ready', ({ language: sttLanguage, smartTurn, speaker }) => {
-    console.log(`[Tutor] STT ready: language=${sttLanguage}, smartTurn=${smartTurn ?? 'unconfirmed'}, speaker=${speaker}`);
+  agent.on('transcription_partial', ({ text, utteranceId, revision, speaker }) =>
+    void publish('transcript', { text, isAgent: false, isInterim: true, utteranceId, revision, speaker }));
+  agent.on('partial_end', ({ utteranceId, reason, speaker }) =>
+    void publish('transcript', { kind: 'partial_end', utteranceId, reason, speaker }));
+  agent.on('sentence', text => {
+    const marker = text.match(RESULT_MARKER)?.[1].toLowerCase();
+    if (marker === 'pass' || marker === 'fail') outcome = marker;
+    const clean = text.replace(/\[(?:PASS|FAIL)\]/gi, '').trim();
+    if (clean) void publish('transcript', { text: clean, isAgent: true });
   });
-
-  agent.on('transcription_partial', ({ text, utteranceId, revision, speaker }) => {
-    console.log(`[Tutor] STT partial: speaker=${speaker}, utterance=${utteranceId}, revision=${revision}, text=${JSON.stringify(text)}`);
-    publishTranscript(text, false, true, { utteranceId, revision, speaker });
+  agent.on('interrupted', () => {
+    outcome = undefined;
+    expectRepetition = false;
+    void publish('interrupted', {});
   });
-
-  agent.on('partial_end', ({ utteranceId, reason, speaker }) => {
-    console.log(`[Tutor] STT partial end: speaker=${speaker}, utterance=${utteranceId}, reason=${reason}`);
-    publish('transcript', { kind: 'partial_end', utteranceId, reason, speaker });
-  });
-
-  agent.on('sentence', (text: string, rawText?: string) => {
-    // Check for result markers before publishing transcript
-    if (PASS_MARKER.test(text)) {
-      publishResult('pass');
-    } else if (FAIL_MARKER.test(text)) {
-      publishResult('fail');
-    }
-
-    // Track if the agent spoke in the target language
-    if (rawText && targetLangTag.test(rawText)) {
-      expectTargetLang = true;
-    }
-
-    // Strip markers from displayed transcript
-    const clean = text.replace(PASS_MARKER, '').replace(FAIL_MARKER, '').trim();
-    if (clean) {
-      console.log(`[Tutor] ${clean}`);
-      publishTranscript(clean, true);
+  agent.on('agentState', state => {
+    void publish('status', { status: state });
+    if (state === 'idle' && outcome && !stopping) {
+      const result = outcome;
+      outcome = undefined;
+      clearTimers();
+      void Promise.resolve(publish('lesson-result', { result })).then(shutdown);
+    } else if (state === 'idle' && expectRepetition && !listeningForRepetition) {
+      listeningForRepetition = true;
+      agent.setSTTLanguage(target.id, { forceWhisper: true });
     }
   });
-
-  agent.on('agentState', (state) => {
-    publish('status', { status: state });
-
-    // When agent finishes speaking and target language was used, switch STT
-    if (state === 'idle' && expectTargetLang) {
-      const targetLang = language === 'ja' ? 'ja' : 'es';
-      agent.setSTTLanguage(targetLang, { forceWhisper: true });
-    }
+  agent.on('error', error => {
+    console.error('[Tutor] Session error', error.name);
+    void Promise.resolve(publish('lesson-result', { result: 'incomplete', feedback: 'The tutor lost its connection. Please try again.' })).then(shutdown);
   });
-
-  agent.on('error', (err) => {
-    console.error('[Agent error]', err);
+  agent.on('disconnected', reason => {
+    clearTimers();
+    if (stopping) return;
+    if (reason === 'agent_stopped') process.exit(0);
+    // The SDK also stops itself when the last participant leaves. In that case
+    // let its in-flight cleanup finish before exiting on agent_stopped.
+    if (agent.running) void shutdown();
   });
+  process.once('disconnect', shutdown);
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 
-  agent.on('disconnected', () => {
-    stopTimer();
-    console.log('Room disconnected, exiting');
-    process.exit(0);
+  await agent.start({
+    room, token: required('AGENT_TOKEN'), wsUrl: required('AGENT_WS_URL'), fallbackUrls,
+    identity: 'tutor-agent', name: 'AI Tutor',
   });
-
-  // ── Start agent ───────────────────────────────────────────────────────────
-
-  console.log(`[Tutor] LLM: ${tutorLLMSettings(process.env.LLM_MODEL).model}; TTS: ${process.env.TTS_PROVIDER || 'dtelecom'}${(process.env.TTS_PROVIDER || 'dtelecom') === 'dtelecom' ? '/supertonic F1 SSML' : ''}`);
-  console.log(`Starting tutor agent for room "${room}" (language: ${language}, duration: ${lessonDuration}s)`);
-
-  if (agentToken && agentWsUrl) {
-    await agent.start({
-      room,
-      token: agentToken,
-      wsUrl: agentWsUrl,
-      identity: 'tutor-agent',
-      name: 'AI Tutor',
-    });
-  } else {
-    await agent.start({
-      room,
-      apiKey,
-      apiSecret,
-      identity: 'tutor-agent',
-      name: 'AI Tutor',
-    });
-  }
-
-  // Wait for the client to confirm it has subscribed to the agent's audio track.
-  // The client sends "client-ready" via data channel once TrackSubscribed fires
-  // on its side, retrying if the Publisher PC isn't ready yet.
-  const agentRoom = agent.room!;
-  let greeted = false;
-
-  agentRoom.on('dataReceived', (payload: Uint8Array, _participant: unknown, _kind: unknown, topic?: string) => {
-    if (topic === 'client-ready' && !greeted) {
-      greeted = true;
-      console.log('Client ready — starting greeting');
-      console.log(`Greeting student: "${greeting}"`);
-      publish('status', { status: 'thinking' });
-      startTimer();
-      agent.say(greeting);
-    }
+  // A grant may be issued even if the student never opens the lesson.
+  joinTimeout = setTimeout(shutdown, 60_000);
+  agent.room!.on('dataReceived', (_payload, participant, _kind, topic) => {
+    if (topic !== 'client-ready' || participant?.identity !== learner || greeted || stopping) return;
+    greeted = true;
+    clearTimeout(joinTimeout);
+    const end = Date.now() + lessonDuration * 1_000;
+    void publish('timer', { remaining: lessonDuration });
+    timer = setInterval(() => {
+      const remaining = Math.max(0, Math.ceil((end - Date.now()) / 1_000));
+      void publish('timer', { remaining });
+      if (!remaining) {
+        clearTimers();
+        void Promise.resolve(publish('lesson-result', { result: 'incomplete' })).then(shutdown);
+      }
+    }, 1_000);
+    void agent.say(greeting).catch(shutdown);
   });
-
-  console.log('Agent is running. Press Ctrl+C to stop.');
-
-  // Graceful shutdown
-  process.on('SIGINT', async () => {
-    console.log('Shutting down...');
-    stopTimer();
-    await agent.stop();
-    process.exit(0);
-  });
-
-  process.on('SIGTERM', async () => {
-    stopTimer();
-    await agent.stop();
-    process.exit(0);
-  });
+  process.send?.({ type: 'ready' });
 }
 
-main().catch((err) => {
-  console.error('Fatal error:', err);
+main().catch(error => {
+  console.error('[Tutor] Startup failed', error instanceof Error ? error.name : 'UnknownError');
   process.exit(1);
 });

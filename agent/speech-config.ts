@@ -10,7 +10,9 @@ export function tutorLLMSettings(model = DEFAULT_LLM_MODEL) {
   };
 }
 
-export function tutorVoices(language: 'es' | 'ja') {
-  // Supertonic F1 supports all three tutor languages with the same voice identity.
-  return { en: { voice: 'F1', langCode: 'en' }, [language]: { voice: 'F1', langCode: language } };
+export function tutorVoices(target: string, explanation = 'en') {
+  return {
+    [explanation]: { voice: 'F1', langCode: explanation },
+    [target]: { voice: 'F1', langCode: target },
+  };
 }

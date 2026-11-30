@@ -10,38 +10,22 @@ interface TranscriptPanelProps {
 }
 
 export default function TranscriptPanel({ entries, interimText, finalizing }: TranscriptPanelProps) {
-  const bottomRef = useRef<HTMLDivElement>(null);
-
+  const list = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (list.current) list.current.scrollTop = list.current.scrollHeight;
   }, [entries, interimText]);
-
   return (
-    <div className="flex min-h-0 w-full flex-col border-t border-white/10 bg-white/[0.02] md:w-96 md:border-t-0 md:border-l">
-      <div className="border-b border-white/10 px-4 py-3">
-        <h3 className="font-medium text-white/80">Transcript</h3>
+    <section className="transcript">
+      <h2>Transcript</h2>
+      <div className="transcript-feed" ref={list} role="log" aria-label="Lesson transcript">
+        {!entries.length && !interimText && <p className="empty-transcript">Your conversation will appear here.</p>}
+        {entries.map(entry => <div className="utterance" key={entry.id} data-speaker={entry.speaker}>
+          <strong>{entry.speaker === "tutor" ? "Tutor" : "You"}</strong><p>{entry.text}</p>
+        </div>)}
+        {interimText && <div className="utterance interim" data-speaker="student">
+          <strong>You · {finalizing ? "Finishing…" : "Listening…"}</strong><p>{interimText}</p>
+        </div>}
       </div>
-      <div className="flex-1 space-y-3 overflow-y-auto p-4">
-        {entries.map((entry) => (
-          <div key={entry.id}>
-            <span
-              className={`text-xs font-medium ${
-                entry.speaker === "tutor" ? "text-blue-400" : "text-green-400"
-              }`}
-            >
-              {entry.speaker === "tutor" ? "Tutor" : "You"}
-            </span>
-            <p className="mt-0.5 text-sm text-white/80">{entry.text}</p>
-          </div>
-        ))}
-        {interimText && (
-          <div>
-            <span className="text-xs font-medium text-green-400/50">You · {finalizing ? "Finishing…" : "Listening…"}</span>
-            <p className="mt-0.5 text-sm italic text-white/40">{interimText}</p>
-          </div>
-        )}
-        <div ref={bottomRef} />
-      </div>
-    </div>
+    </section>
   );
 }

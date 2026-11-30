@@ -46,20 +46,6 @@ describe("TranscriptPanel", () => {
     expect(screen.getByText("Transcript")).toBeInTheDocument();
   });
 
-  it("color-codes student (green) vs tutor (blue)", () => {
-    const entries: TranscriptEntry[] = [
-      { id: "1", speaker: "student", text: "Hi", timestamp: 1000 },
-      { id: "2", speaker: "tutor", text: "Hello", timestamp: 2000 },
-    ];
-
-    render(<TranscriptPanel entries={entries} />);
-
-    const youLabel = screen.getByText("You");
-    const tutorLabel = screen.getByText("Tutor");
-
-    expect(youLabel.className).toContain("text-green-400");
-    expect(tutorLabel.className).toContain("text-blue-400");
-  });
 });
 
 describe('Provisional transcript display', () => {

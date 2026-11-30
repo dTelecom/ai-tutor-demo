@@ -1,0 +1,29 @@
+name: Tutor checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tutor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install locked dependencies in Linux
+        run: docker build --target dependencies -t tutor-dependencies .
+      - name: Check types and tests
+        run: |
+          docker run --rm -v "$PWD:/source:ro" tutor-dependencies sh -ec 'cp -a /source/. /app/ && npm run typecheck && npm test'
+      - name: Build the deployable image
+        run: docker build -t tutor-check .
+      - name: Exercise the container
+        run: |
+          docker run -d --name tutor -p 127.0.0.1:3100:3000 tutor-check
+          trap 'docker logs tutor; docker rm -f tutor' EXIT
+          curl --retry 20 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:3100/ >/dev/null
+          curl -fsS http://127.0.0.1:3100/lessons/es >/dev/null
+          docker exec tutor node -e "require('node:fs').accessSync('lessons/es-beginner-1.md')"

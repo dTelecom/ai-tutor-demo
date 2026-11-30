@@ -1,61 +1,30 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-
-const mockSetMicrophoneEnabled = vi.fn().mockResolvedValue(undefined);
-const mockDisconnect = vi.fn();
-const mockPush = vi.fn();
-
-vi.mock("@dtelecom/components-react", () => ({
-  useLocalParticipant: vi.fn(() => ({
-    localParticipant: { setMicrophoneEnabled: mockSetMicrophoneEnabled },
-  })),
-  useRoomContext: vi.fn(() => ({
-    disconnect: mockDisconnect,
-  })),
-}));
-
-vi.mock("next/navigation", () => ({
-  useRouter: vi.fn(() => ({ push: mockPush })),
-}));
-
 import SessionControls from "@/components/SessionControls";
+const state = vi.hoisted(() => ({ isMicrophoneEnabled: true, localParticipant: { setMicrophoneEnabled: vi.fn() } }));
+vi.mock("@dtelecom/components-react", () => ({ useLocalParticipant: () => state }));
 
 describe("SessionControls", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+  beforeEach(() => { state.isMicrophoneEnabled = true; state.localParticipant.setMicrophoneEnabled.mockReset(); });
+
+  it("reflects the actual microphone state and lets the learner leave", async () => {
+    const leave = vi.fn();
+    const { rerender } = render(<SessionControls onLeave={leave} />);
+    fireEvent.click(screen.getByRole("button", { name: "Mute" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Mute" })).toBeEnabled());
+    expect(state.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
+    state.isMicrophoneEnabled = false;
+    rerender(<SessionControls onLeave={leave} />);
+    expect(screen.getByText("Microphone muted")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Unmute" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "End lesson" }));
+    expect(leave).toHaveBeenCalledOnce();
   });
 
-  it("renders Mute and End Session buttons", () => {
-    render(<SessionControls />);
-
-    expect(screen.getByText("Mute")).toBeInTheDocument();
-    expect(screen.getByText("End Session")).toBeInTheDocument();
-  });
-
-  it("toggles mute on click", async () => {
-    render(<SessionControls />);
-
-    fireEvent.click(screen.getByText("Mute"));
-
-    expect(mockSetMicrophoneEnabled).toHaveBeenCalledWith(false);
-  });
-
-  it("shows Unmute after muting", async () => {
-    render(<SessionControls />);
-
-    fireEvent.click(screen.getByText("Mute"));
-
-    await waitFor(() => {
-      expect(screen.getByText("Unmute")).toBeInTheDocument();
-    });
-  });
-
-  it("disconnects and navigates home on End Session", () => {
-    render(<SessionControls />);
-
-    fireEvent.click(screen.getByText("End Session"));
-
-    expect(mockDisconnect).toHaveBeenCalled();
-    expect(mockPush).toHaveBeenCalledWith("/");
+  it("shows a recoverable microphone error", async () => {
+    state.localParticipant.setMicrophoneEnabled.mockRejectedValueOnce(new Error("device failed"));
+    render(<SessionControls onLeave={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Mute" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("microphone");
   });
 });

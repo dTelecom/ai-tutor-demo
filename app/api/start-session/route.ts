@@ -1,254 +1,100 @@
-import { AccessToken } from "@dtelecom/server-sdk-js";
-import { DtelecomGateway, InsufficientCreditsError } from "@dtelecom/x402-client";
-import { privateKeyToAccount } from "viem/accounts";
-import { NextRequest, NextResponse } from "next/server";
-import { spawn, ChildProcess } from "child_process";
-import { resolve } from "path";
-import { readFileSync } from "fs";
-import { getLesson } from "@/lib/languages";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { NextResponse } from "next/server";
+import { defaultExplanationLanguage, getLanguage, getLesson, getLessonGreeting } from "@/lib/languages";
+import type { Lesson, StartSessionResponse } from "@/lib/types";
+import { claimStart, createGateway, reserveLesson } from "@/lib/server/tutor-gateway";
+import { startTutorWorker } from "@/lib/server/tutor-worker";
 
-/** x402 gateway singleton — created once if WALLET_PRIVATE_KEY + GATEWAY_URL are set. */
-const gateway =
-  process.env.WALLET_PRIVATE_KEY && process.env.GATEWAY_URL
-    ? new DtelecomGateway({
-        gatewayUrl: process.env.GATEWAY_URL,
-        account: privateKeyToAccount(
-          process.env.WALLET_PRIVATE_KEY as `0x${string}`,
-        ),
-      })
-    : null;
+const inFlight = new Map<string, { inputs: string; response: Promise<StartSessionResponse> }>();
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-/** Auto top-up: buy $1 of credits when balance drops below 500k microcredits (~2 sessions). */
-async function ensureCredits() {
-  if (!gateway) return;
-  try {
-    const acct = await gateway.getAccount();
-    if (BigInt(acct.availableBalance) < BigInt(500_000)) {
-      await gateway.buyCredits({ amountUsd: 1.0 });
-    }
-  } catch {
-    // Account doesn't exist yet — first purchase creates it
-    await gateway.buyCredits({ amountUsd: 1.0 });
-  }
+function error(message: string, status: number, restartRequired = false) {
+  return NextResponse.json({ error: message, restartRequired }, { status });
 }
 
-/** Track spawned agent processes so we can kill them on exit. */
-const agentProcesses = new Set<ChildProcess>();
-
-function cleanupAgents() {
-  for (const child of agentProcesses) {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // already dead
+async function startLesson(
+  lesson: Lesson, studentName: string, userId: string, explanationLanguage: string,
+  clientIp: string | undefined, onExit: () => void,
+): Promise<StartSessionResponse> {
+  const connection = createGateway();
+  const prompt = await readFile(resolve("lessons", lesson.promptFile), "utf8");
+  const durationMinutes = lesson.durationMin + 1;
+  const roomName = `tutor-${lesson.id}-${randomUUID()}`;
+  const studentIdentity = studentName === "tutor-agent" ? "student-tutor-agent" : studentName;
+  const bundle = await reserveLesson(connection, {
+    roomName, participantIdentity: "tutor-agent", clientIdentity: studentIdentity,
+    clientIp,
+    durationMinutes, language: lesson.languageId,
+  });
+  const { agent, client }: {
+    agent: typeof bundle.webrtc.agent & { fallbackUrls?: string[] };
+    client: typeof bundle.webrtc.client & { fallbackUrls?: string[] };
+  } = bundle.webrtc;
+  await startTutorWorker({
+    AGENT_ROOM: roomName, AGENT_TOKEN: agent.token, AGENT_WS_URL: agent.wsUrl,
+    AGENT_FALLBACK_URLS: JSON.stringify(agent.fallbackUrls ?? []),
+    AGENT_STT_URL: bundle.stt.serverUrl, AGENT_STT_TOKEN: bundle.stt.token,
+    AGENT_TTS_URL: bundle.tts.serverUrl, AGENT_TTS_TOKEN: bundle.tts.token,
+    AGENT_LANGUAGE: lesson.languageId, AGENT_EXPLANATION_LANGUAGE: explanationLanguage,
+    AGENT_GREETING: getLessonGreeting(lesson, explanationLanguage),
+    AGENT_SYSTEM_PROMPT: prompt + "\n\nLesson vocabulary and objectives:\n" + lesson.objectives.join("\n"),
+    AGENT_USER_ID: userId, AGENT_STUDENT_IDENTITY: studentIdentity,
+    AGENT_LESSON_DURATION: String(lesson.durationMin * 60),
+  }, async service => {
+    const remainingMinutes = Math.ceil((Date.parse(bundle.expiresAt) - Date.now()) / 60_000);
+    if (remainingMinutes <= 0) throw new Error("Lesson grants expired");
+    if (service === "stt") {
+      return connection.gateway.createSTTSession({ durationMinutes: remainingMinutes, language: lesson.languageId });
     }
-  }
-  agentProcesses.clear();
+    return connection.gateway.createTTSSession({ maxCharacters: 10_000, language: lesson.languageId });
+  }, onExit);
+  return { roomName, token: client.token, wsUrl: client.wsUrl, fallbackUrls: client.fallbackUrls ?? [] };
 }
 
-// Kill all agents when the parent process exits
-process.on("SIGINT", () => {
-  cleanupAgents();
-  process.exit(0);
-});
-process.on("SIGTERM", () => {
-  cleanupAgents();
-  process.exit(0);
-});
-process.on("exit", cleanupAgents);
+export async function POST(req: Request) {
+  const body = await req.json().catch(() => null);
+  const studentName = typeof body?.studentName === "string" ? body.studentName.trim() : "";
+  if (!studentName || studentName.length > 64 || typeof body.lessonId !== "string") {
+    return error("Choose a lesson and enter a name of up to 64 characters.", 400);
+  }
 
-export async function POST(req: NextRequest) {
+  const lesson = getLesson(body.lessonId);
+  if (!lesson) return error("Invalid lesson.", 400);
+
+  const explanationLanguage = body.explanationLanguage ?? defaultExplanationLanguage(lesson.languageId);
+  if (!getLanguage(explanationLanguage) || explanationLanguage === lesson.languageId) {
+    return error("Choose a different explanation language.", 400);
+  }
+
+  // Older clients can still start a lesson without sending an idempotency key.
+  const requestId = body.requestId === undefined ? randomUUID() : body.requestId;
+  if (typeof requestId !== "string" || !uuid.test(requestId)) return error("Invalid lesson request ID.", 400);
+  const userId = body.userId ?? "";
+  if (typeof userId !== "string" || userId.length > 128) return error("Invalid student profile.", 400);
+  const inputs = JSON.stringify([lesson.id, studentName, userId, explanationLanguage]);
+
   try {
-    const { lessonId, studentName, userId, sttProvider, ttsProvider } =
-      await req.json();
+    let entry = inFlight.get(requestId);
+    if (entry && entry.inputs !== inputs) return error("Start a new request for this lesson.", 409, true);
 
-    if (!lessonId || !studentName) {
-      return NextResponse.json(
-        { error: "lessonId and studentName are required" },
-        { status: 400 },
-      );
-    }
-
-    const lesson = getLesson(lessonId);
-    if (!lesson) {
-      return NextResponse.json(
-        { error: "Invalid lesson" },
-        { status: 400 },
-      );
-    }
-
-    // Read lesson prompt from .md file
-    const promptPath = resolve(process.cwd(), "lessons", lesson.promptFile);
-    let systemPrompt: string;
-    try {
-      systemPrompt = readFileSync(promptPath, "utf-8");
-    } catch {
-      return NextResponse.json(
-        { error: `Lesson prompt file not found: ${lesson.promptFile}` },
-        { status: 500 },
-      );
-    }
-
-    const apiKey = process.env.API_KEY;
-    const apiSecret = process.env.API_SECRET;
-
-    // Generate room name
-    const roomId = Math.random().toString(36).slice(2, 8);
-    const roomName = `tutor-${lessonId}-${roomId}`;
-
-    // ── WebRTC — dual mode ──────────────────────────────────────────────────
-    let token: string;
-    let wsUrl: string;
-    const agentEnv: Record<string, string> = {};
-
-    if (apiKey && apiSecret) {
-      // Legacy mode: API_KEY + API_SECRET
-      const at = new AccessToken(apiKey, apiSecret, {
-        identity: studentName,
-        name: studentName,
-      });
-      at.addGrant({
-        roomJoin: true,
-        room: roomName,
-        canPublish: true,
-        canSubscribe: true,
-        canPublishData: true,
-      });
-      token = at.toJwt();
-      const clientIp = (req.headers.get("x-forwarded-for") ?? "127.0.0.1")
-        .split(",")[0]
-        .trim();
-      wsUrl = await at.getWsUrl(clientIp);
-
-      // Agent will use API_KEY/API_SECRET from process.env
-    } else if (gateway) {
-      // x402 mode — single bundled call for WebRTC + STT + TTS
-      await ensureCredits();
-
-      const clientIp = (req.headers.get("x-forwarded-for") ?? "127.0.0.1")
-        .split(",")[0]
-        .trim();
-
-      let bundle;
-      try {
-        bundle = await gateway.createAgentSession({
-          roomName,
-          participantIdentity: "tutor-agent",
-          clientIdentity: studentName,
-          clientIp,
-          durationMinutes: 16,
-          language: lesson.languageId,
-        });
-      } catch (err) {
-        if (err instanceof InsufficientCreditsError) {
-          await gateway.buyCredits({ amountUsd: 1.0 });
-          bundle = await gateway.createAgentSession({
-            roomName,
-            participantIdentity: "tutor-agent",
-            clientIdentity: studentName,
-            clientIp,
-            durationMinutes: 16,
-            language: lesson.languageId,
-          });
-        } else {
-          throw err;
-        }
+    if (!entry) {
+      const expires = Date.now() + (lesson.durationMin + 1) * 60_000;
+      if (!claimStart(requestId, expires)) {
+        return error("This lesson request has ended. Start a new lesson.", 409, true);
       }
-
-      token = bundle.webrtc.client.token;
-      wsUrl = bundle.webrtc.client.wsUrl;
-
-      agentEnv.AGENT_TOKEN = bundle.webrtc.agent.token;
-      agentEnv.AGENT_WS_URL = bundle.webrtc.agent.wsUrl;
-      agentEnv.AGENT_STT_URL = bundle.stt.serverUrl;
-      agentEnv.AGENT_STT_TOKEN = bundle.stt.token;
-      agentEnv.AGENT_TTS_URL = bundle.tts.serverUrl;
-      agentEnv.AGENT_TTS_TOKEN = bundle.tts.token;
-    } else {
-      return NextResponse.json(
-        {
-          error:
-            "Configure API_KEY+API_SECRET or WALLET_PRIVATE_KEY+GATEWAY_URL",
-        },
-        { status: 500 },
-      );
+      const clientIp = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+      const response = startLesson(lesson, studentName, userId, explanationLanguage, clientIp,
+        () => inFlight.delete(requestId));
+      entry = { inputs, response };
+      inFlight.set(requestId, entry);
     }
-
-    // ── dTelecom STT/TTS — x402 only (legacy mode needs separate sessions) ──
-    const effectiveSTT = sttProvider || process.env.STT_PROVIDER || "dtelecom";
-    const effectiveTTS = ttsProvider || process.env.TTS_PROVIDER || "dtelecom";
-
-    if (apiKey && apiSecret) {
-      // Legacy WebRTC mode — STT/TTS still need x402 gateway
-      if (effectiveSTT === "dtelecom") {
-        if (!gateway) {
-          return NextResponse.json(
-            { error: "dTelecom STT requires WALLET_PRIVATE_KEY+GATEWAY_URL" },
-            { status: 500 },
-          );
-        }
-        await ensureCredits();
-        const sttSession = await gateway.createSTTSession({
-          durationMinutes: 16,
-          language: lesson.languageId,
-        });
-        agentEnv.AGENT_STT_URL = sttSession.serverUrl;
-        agentEnv.AGENT_STT_TOKEN = sttSession.token;
-      }
-
-      if (effectiveTTS === "dtelecom") {
-        if (!gateway) {
-          return NextResponse.json(
-            { error: "dTelecom TTS requires WALLET_PRIVATE_KEY+GATEWAY_URL" },
-            { status: 500 },
-          );
-        }
-        await ensureCredits();
-        const ttsSession = await gateway.createTTSSession({
-          maxCharacters: 10000,
-          language: lesson.languageId,
-        });
-        agentEnv.AGENT_TTS_URL = ttsSession.serverUrl;
-        agentEnv.AGENT_TTS_TOKEN = ttsSession.token;
-      }
-    }
-
-    // ── Spawn agent process ─────────────────────────────────────────────────
-    try {
-      const agentPath = resolve(process.cwd(), "agent/tutor-agent.ts");
-      const child = spawn("npx", ["tsx", agentPath], {
-        env: {
-          ...process.env,
-          ...agentEnv,
-          AGENT_ROOM: roomName,
-          AGENT_LANGUAGE: lesson.languageId,
-          AGENT_SYSTEM_PROMPT: systemPrompt,
-          AGENT_GREETING: lesson.greeting,
-          AGENT_LESSON_DURATION: String(lesson.durationMin * 60),
-          AGENT_USER_ID: userId || "",
-          DEBUG: process.env.DEBUG || "@dtelecom/agents*",
-          DUMP_AUDIO: process.env.DUMP_AUDIO || "",
-          ...(sttProvider && { STT_PROVIDER: sttProvider }),
-          ...(ttsProvider && { TTS_PROVIDER: ttsProvider }),
-        },
-        stdio: ["ignore", "inherit", "inherit"],
-      });
-
-      agentProcesses.add(child);
-      child.on("exit", () => {
-        agentProcesses.delete(child);
-      });
-    } catch (spawnErr) {
-      console.error("Failed to spawn agent:", spawnErr);
-      // Don't fail the request — student can still join, agent can be started manually
-    }
-
-    return NextResponse.json({ token, wsUrl, roomName });
-  } catch (e: unknown) {
-    console.error("[start-session] ERROR:", e);
-    return NextResponse.json(
-      { error: e instanceof Error ? e.message : "Internal server error" },
-      { status: 500 },
-    );
+    return NextResponse.json(await entry.response, { headers: { "Cache-Control": "no-store" } });
+  } catch (cause) {
+    inFlight.delete(requestId);
+    // Errors from speech, wallet and room SDKs can contain signed request details.
+    console.error("Tutor start failed", cause instanceof Error ? cause.name : "UnknownError");
+    return error("Your tutor could not join. Please try starting the lesson again.", 503, true);
   }
 }

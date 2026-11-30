@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { languages } from '../lib/languages';
 import { TutorSSMLTTS, tutorSSML } from '../agent/ssml-tts';
 import { tutorLLMSettings, tutorVoices } from '../agent/speech-config';
 
@@ -12,6 +13,17 @@ describe('Tutor server SSML', () => {
     expect(doc.documentElement.textContent).toContain('hola & <break time="5s"/>');
     expect(doc.documentElement.textContent).not.toContain('[PASS]');
     expect(tutorVoices(language)[language]).toEqual({ voice: 'F1', langCode: language });
+  });
+  it('preserves the explanation voice and practice language for every distinct pair', () => {
+    for (const base of languages) {
+      for (const target of languages.filter(lang => lang.id !== base.id)) {
+        const xml = tutorSSML(`A <lang xml:lang="${target.id}">B</lang> C`, target.id, base.id);
+        expect(xml).toBe(`<speak xml:lang="${base.id}">A <lang xml:lang="${target.id}">B</lang> C</speak>`);
+        const voices = tutorVoices(target.id, base.id);
+        expect(Object.keys(voices)).toEqual([base.id, target.id]);
+        expect(voices[base.id].voice).toBe(voices[target.id].voice);
+      }
+    }
   });
   it('rejects unexpected language routing', () => {
     expect(() => tutorSSML('<lang xml:lang="ru">Привет</lang>', 'es')).toThrow('Unsupported tutor language');

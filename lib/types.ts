@@ -62,5 +62,6 @@ export interface TranscriptEntry {
 export interface StartSessionResponse {
   token: string;
   wsUrl: string;
+  fallbackUrls?: string[];
   roomName: string;
 }

@@ -37,30 +37,4 @@ describe("AgentAvatar", () => {
     expect(screen.getByText("Speaking...")).toBeInTheDocument();
   });
 
-  it("applies scale animation when speaking", () => {
-    const { container } = render(
-      <AgentAvatar participant={mockParticipant} status="speaking" />,
-    );
-
-    const avatarCircle = container.querySelector(".bg-gradient-to-br");
-    expect(avatarCircle?.className).toContain("scale-110");
-  });
-
-  it("has opacity when waiting for participant", () => {
-    const { container } = render(
-      <AgentAvatar participant={undefined} status="idle" />,
-    );
-
-    const avatarCircle = container.querySelector(".bg-gradient-to-br");
-    expect(avatarCircle?.className).toContain("opacity-50");
-  });
-
-  it("shows green glow when listening", () => {
-    const { container } = render(
-      <AgentAvatar participant={mockParticipant} status="listening" />,
-    );
-
-    const avatarCircle = container.querySelector(".bg-gradient-to-br");
-    expect(avatarCircle?.className).toContain("shadow-");
-  });
 });

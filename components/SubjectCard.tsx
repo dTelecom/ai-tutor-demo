@@ -1,31 +1,24 @@
-"use client";
-
+import Link from "next/link";
 import type { Language } from "@/lib/types";
 
 interface SubjectCardProps {
   language: Language;
-  selected: boolean;
-  onClick: () => void;
+  completed: number;
+  lessonCount: number;
 }
 
-export default function SubjectCard({
-  language,
-  selected,
-  onClick,
-}: SubjectCardProps) {
+const greetings: Record<string, string> = {
+  es: "¡Hola!", ja: "こんにちは", fr: "Bonjour", de: "Hallo", it: "Ciao", pt: "Olá", en: "Hello",
+};
+
+export default function SubjectCard({ language, completed, lessonCount }: SubjectCardProps) {
   return (
-    <button
-      onClick={onClick}
-      className={`flex flex-col items-center gap-3 rounded-xl border-2 p-6 text-center transition-all hover:border-blue-500 hover:bg-white/5 ${
-        selected
-          ? "border-blue-500 bg-white/10"
-          : "border-white/10 bg-white/[0.02]"
-      }`}
-    >
-      <span className="text-4xl">{language.icon}</span>
-      <h3 className="text-lg font-semibold">{language.name}</h3>
-      <p className="text-xs text-white/40">{language.nativeName}</p>
-      <p className="text-sm text-white/60">{language.description}</p>
-    </button>
+    <Link className="subject" href={`/lessons/${language.id}`} data-language={language.id} aria-label={`Practice ${language.name}. ${completed} of ${lessonCount} lessons complete.`}>
+      <div className="subject-art" aria-hidden="true"><span lang={language.id}>{greetings[language.id] || language.nativeName}</span></div>
+      <div className="subject-body">
+        <div><h2>{language.name}</h2><p>{completed ? `${completed} of ${lessonCount} complete` : language.name === language.nativeName ? `${lessonCount} beginner lessons` : language.nativeName}</p></div>
+        <span className="arrow" aria-hidden="true">↗</span>
+      </div>
+    </Link>
   );
 }

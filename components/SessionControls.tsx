@@ -1,47 +1,32 @@
 "use client";
 
-import {
-  useLocalParticipant,
-  useRoomContext,
-} from "@dtelecom/components-react";
-import { useRouter } from "next/navigation";
+import { useLocalParticipant } from "@dtelecom/components-react";
 import { useState } from "react";
 
-export default function SessionControls() {
-  const router = useRouter();
-  const room = useRoomContext();
-  const { localParticipant } = useLocalParticipant();
-  const [muted, setMuted] = useState(false);
+export default function SessionControls({ onLeave }: { onLeave: () => void }) {
+  const { localParticipant, isMicrophoneEnabled } = useLocalParticipant();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
-  async function toggleMute() {
-    const next = !muted;
-    await localParticipant.setMicrophoneEnabled(!next);
-    setMuted(next);
+  async function toggleMicrophone() {
+    setBusy(true);
+    setError("");
+    try {
+      await localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
+    } catch {
+      setError("Check your microphone and browser permission, then try again.");
+    } finally {
+      setBusy(false);
+    }
   }
-
-  function endSession() {
-    room.disconnect();
-    router.push("/");
-  }
-
   return (
-    <div className="flex items-center justify-center gap-4 border-t border-white/10 p-4">
-      <button
-        onClick={toggleMute}
-        className={`rounded-lg px-6 py-2 font-medium transition-colors ${
-          muted
-            ? "bg-red-600 hover:bg-red-700"
-            : "bg-white/10 hover:bg-white/20"
-        }`}
-      >
-        {muted ? "Unmute" : "Mute"}
+    <footer className="session-controls">
+      {error && <span role="alert">{error}</span>}
+      {!isMicrophoneEnabled && <span role="status">Microphone muted</span>}
+      <button disabled={busy} onClick={toggleMicrophone} className="secondary-action">
+        {isMicrophoneEnabled ? "Mute" : "Unmute"}
       </button>
-      <button
-        onClick={endSession}
-        className="rounded-lg bg-white/10 px-6 py-2 font-medium transition-colors hover:bg-red-600"
-      >
-        End Session
-      </button>
-    </div>
+      <button onClick={onLeave} className="end-action">End lesson</button>
+    </footer>
   );
 }

@@ -12,21 +12,21 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@dtelecom/agents-js": "0.5.0",
-    "@dtelecom/components-react": "^1.0.46",
-    "@dtelecom/components-styles": "^1.0.27",
-    "@dtelecom/livekit-client": "^1.12.21",
-    "@dtelecom/server-sdk-js": "^3.2.0",
-    "@dtelecom/server-sdk-node": "0.2.6",
-    "@dtelecom/x402-client": "0.4.0",
+    "@dtelecom/agents-js": "0.12.1",
+    "@dtelecom/components-react": "1.0.47",
+    "@dtelecom/components-styles": "1.0.28",
+    "@dtelecom/livekit-client": "1.13.1",
+    "@dtelecom/server-sdk-js": "4.4.1",
+    "@dtelecom/server-sdk-node": "0.4.1",
+    "@dtelecom/x402-client": "0.7.3",
     "@huggingface/transformers": "^3.8.1",
     "better-sqlite3": "^12.6.2",
     "eld": "^2.0.2",
-    "ethers": "^6.16.0",
-    "next": "16.1.6",
-    "react": "19.2.4",
-    "react-dom": "19.2.4",
-    "sqlite-vec": "^0.1.7-alpha.2",
+    "geist": "1.9.2",
+    "next": "16.4.6",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "sqlite-vec": "0.1.9",
     "viem": "^2.46.3"
   },
   "optionalDependencies": {
@@ -45,10 +45,12 @@
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^5.1.4",
     "jsdom": "^28.1.0",
-    "patch-package": "^8.0.0",
     "tailwindcss": "^4",
     "tsx": "^4.19.0",
     "typescript": "^5",
     "vitest": "^4.0.18"
+  },
+  "engines": {
+    "node": ">=22.14.0"
   }
 }

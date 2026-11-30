@@ -1,11 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { languages, getLanguage, lessons, getLesson, getLessonsForLanguage } from "@/lib/languages";
+import { languages, getLanguage, getLessonGreeting, defaultExplanationLanguage, lessons, getLesson, getLessonsForLanguage } from "@/lib/languages";
 
 describe("languages", () => {
-  it("has 2 languages", () => {
-    expect(languages).toHaveLength(2);
-  });
-
   it("each language has required fields", () => {
     for (const l of languages) {
       expect(l.id).toBeTruthy();
@@ -18,7 +14,7 @@ describe("languages", () => {
 
   it("has expected language ids", () => {
     const ids = languages.map((l) => l.id);
-    expect(ids).toEqual(["es", "ja"]);
+    expect(ids).toEqual(["es", "ja", "en", "fr", "de", "it", "pt"]);
   });
 });
 
@@ -35,8 +31,20 @@ describe("getLanguage", () => {
 });
 
 describe("lessons", () => {
-  it("has 6 lessons total (3 per language)", () => {
-    expect(lessons).toHaveLength(6);
+  it("offers three separate beginner lessons in each target language", () => {
+    expect(new Set(lessons.map(l => l.id)).size).toBe(lessons.length);
+    for (const lang of languages) {
+      expect(getLessonsForLanguage(lang.id).map(lesson => lesson.number)).toEqual([1, 2, 3]);
+      expect(defaultExplanationLanguage(lang.id)).not.toBe(lang.id);
+    }
+  });
+
+  it("greets in the selected explanation language, including when learning English", () => {
+    const lesson = getLesson("en-beginner-1")!;
+    expect(getLessonGreeting(lesson, "es")).toContain("inglés");
+    expect(getLessonGreeting(getLesson("fr-beginner-1")!, "ja")).toContain("フランス語");
+    const existing = getLesson("es-beginner-1")!;
+    expect(getLessonGreeting(existing, "en")).toBe(existing.greeting);
   });
 
   it("each lesson has required fields", () => {

@@ -87,8 +87,12 @@ export class LangDetectTTS implements TTSPlugin {
 
   async warmup(): Promise<void> {
     // Load eld lazily via dynamic import (ESM-only package).
-    this.eld = await loadEld();
-    this.eld.setLanguageSubset(this.langSubset);
+    // Word-level scores were calibrated for English explanations with Spanish
+    // or Japanese examples. Other pairs use the LLM's explicit language tags.
+    if (this.defaultLang === 'en' && this.targetLangs.every(code => code === 'es' || code === 'ja')) {
+      this.eld = await loadEld();
+      this.eld.setLanguageSubset(this.langSubset);
+    }
     if (this.inner.warmup) await this.inner.warmup();
   }
 

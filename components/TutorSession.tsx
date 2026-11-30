@@ -7,10 +7,9 @@ import {
   useRoomContext,
 } from "@dtelecom/components-react";
 import { DataPacket_Kind, RoomEvent, Track } from "@dtelecom/livekit-client";
-import { useRouter } from "next/navigation";
 import type { LessonResult } from "@/lib/types";
 import { initialTranscripts, receiveTranscript } from "@/lib/transcripts";
-import { getLesson } from "@/lib/languages";
+import { getLanguage, getLesson } from "@/lib/languages";
 import { markLessonPassed } from "@/lib/progress";
 import AgentAvatar from "./AgentAvatar";
 import type { AgentStatus } from "./AgentAvatar";
@@ -18,7 +17,9 @@ import TranscriptPanel from "./TranscriptPanel";
 import SessionControls from "./SessionControls";
 
 interface TutorSessionProps {
-  roomName: string;
+  explanationLanguage?: string;
+  onLeave: () => void;
+  onResult: () => void;
   lessonId: string;
 }
 
@@ -28,9 +29,8 @@ function formatTime(seconds: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
-export default function TutorSession({ roomName, lessonId }: TutorSessionProps) {
+export default function TutorSession({ lessonId, explanationLanguage, onLeave, onResult }: TutorSessionProps) {
   const room = useRoomContext();
-  const router = useRouter();
   const remoteParticipants = useRemoteParticipants();
   const agentParticipant = remoteParticipants.find(
     (p) => p.identity === "tutor-agent",
@@ -40,7 +40,9 @@ export default function TutorSession({ roomName, lessonId }: TutorSessionProps) 
 
   const [transcripts, receive] = useReducer((state: typeof initialTranscripts, message: unknown) => receiveTranscript(state, message), initialTranscripts);
   const [agentStatus, setAgentStatus] = useState<AgentStatus>("preparing");
+  const [interrupted, setInterrupted] = useState(false);
   const [timeRemaining, setTimeRemaining] = useState<number | null>(null);
+  const [feedback, setFeedback] = useState("");
   const [lessonResult, setLessonResult] = useState<LessonResult | null>(null);
 
   // Track whether we've already saved the pass result
@@ -56,8 +58,14 @@ export default function TutorSession({ roomName, lessonId }: TutorSessionProps) 
         if (topic === "status") {
           const s = msg.status as string;
           if (s === "idle" || s === "preparing" || s === "listening" || s === "thinking" || s === "speaking") {
+            if (s === "speaking" || s === "thinking") setInterrupted(false);
             setAgentStatus(s);
           }
+          return;
+        }
+
+        if (topic === "interrupted") {
+          setInterrupted(true);
           return;
         }
 
@@ -68,7 +76,11 @@ export default function TutorSession({ roomName, lessonId }: TutorSessionProps) 
 
         if (topic === "lesson-result") {
           const result = msg.result as LessonResult;
-          setLessonResult(result);
+          if (result === "pass" || result === "fail" || result === "incomplete") {
+            onResult();
+            setFeedback(typeof msg.feedback === "string" ? msg.feedback : "");
+            setLessonResult(result);
+          }
           return;
         }
 
@@ -79,7 +91,7 @@ export default function TutorSession({ roomName, lessonId }: TutorSessionProps) 
         // ignore malformed data
       }
     },
-    [],
+    [onResult],
   );
 
   useEffect(() => {
@@ -94,43 +106,38 @@ export default function TutorSession({ roomName, lessonId }: TutorSessionProps) 
   // Also checks on mount in case TrackSubscribed already fired during connection.
   const sentReady = useRef(false);
   useEffect(() => {
+    let active = true;
+    let pending = false;
     let retryTimer: ReturnType<typeof setTimeout>;
 
-    const sendReady = () => {
-      if (sentReady.current) return;
+    const sendReady = async () => {
+      if (!active || sentReady.current || pending) return;
+      pending = true;
       try {
         const payload = new TextEncoder().encode(JSON.stringify({ ready: true }));
-        room.localParticipant
-          .publishData(payload, DataPacket_Kind.RELIABLE, { topic: "client-ready" })
-          .then(() => { sentReady.current = true; })
-          .catch(() => { retryTimer = setTimeout(sendReady, 200); });
+        await room.localParticipant.publishData(payload, DataPacket_Kind.RELIABLE, { topic: "client-ready" });
+        sentReady.current = true;
       } catch {
-        retryTimer = setTimeout(sendReady, 200);
+        if (active) retryTimer = setTimeout(sendReady, 200);
+      } finally {
+        pending = false;
       }
     };
 
-    // Check if we already have the agent's audio track (event fired before mount)
-    for (const p of remoteParticipants) {
-      for (const pub of p.audioTracks.values()) {
-        if (pub.isSubscribed) {
-          sendReady();
-        }
-      }
+    // The audio subscription can already exist when React mounts this listener.
+    if (agentParticipant && [...agentParticipant.audioTracks.values()].some(publication => publication.isSubscribed)) {
+      void sendReady();
     }
-
-    // Listen for future track subscriptions
-    const onTrackSubscribed = (track: { kind: string }) => {
-      if (track.kind === Track.Kind.Audio) {
-        sendReady();
-      }
+    const onTrackSubscribed = (track: { kind: string }, _publication: unknown, participant: { identity: string }) => {
+      if (track.kind === Track.Kind.Audio && participant.identity === "tutor-agent") void sendReady();
     };
-
     room.on(RoomEvent.TrackSubscribed, onTrackSubscribed);
     return () => {
+      active = false;
       room.off(RoomEvent.TrackSubscribed, onTrackSubscribed);
       clearTimeout(retryTimer);
     };
-  }, [room, remoteParticipants]);
+  }, [room, agentParticipant]);
 
   // Save pass result to progress
   useEffect(() => {
@@ -140,74 +147,40 @@ export default function TutorSession({ roomName, lessonId }: TutorSessionProps) 
     }
   }, [lessonResult, lesson]);
 
-  // Result overlay
   if (lessonResult) {
     const passed = lessonResult === "pass";
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-6 p-8">
-        <div
-          className={`flex h-20 w-20 items-center justify-center rounded-full text-4xl ${
-            passed ? "bg-green-500/20" : "bg-amber-500/20"
-          }`}
-        >
-          {passed ? "\u2713" : "\u2717"}
-        </div>
-        <h2 className="text-2xl font-bold">
-          {passed ? "Lesson Passed!" : "Not Quite Yet"}
-        </h2>
-        <p className="max-w-md text-center text-white/60">
-          {passed
-            ? "Great job! You can move on to the next lesson."
-            : "Don't worry — you can retry this lesson anytime."}
-        </p>
-        <div className="flex gap-3">
-          <button
-            onClick={() => router.push(`/lessons/${lesson?.languageId ?? "es"}`)}
-            className="rounded-lg bg-white/10 px-6 py-2 text-sm font-medium hover:bg-white/20 transition-colors"
-          >
-            Back to Lessons
-          </button>
-        </div>
+      <section className="result">
+        <div className="result-mark" aria-hidden="true">{passed ? "✓" : "↻"}</div>
+        <h1>{passed ? "Lesson complete" : lessonResult === "incomplete" ? "Lesson ended" : "Keep practicing"}</h1>
+        <p>{lesson?.title}</p>
+        {feedback && <p>{feedback}</p>}
+        {passed && <ul>{lesson?.objectives.map(item => <li key={item}>{item}</li>)}</ul>}
+        <button onClick={onLeave} className="action">Back to lessons</button>
         <RoomAudioRenderer />
-      </div>
+      </section>
     );
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {/* Top bar: lesson info + timer */}
-      {lesson && (
-        <div className="flex items-center justify-between border-b border-white/10 px-4 sm:px-6 py-3">
-          <div className="min-w-0">
-            <h2 className="text-sm font-semibold truncate">
-              Lesson {lesson.number}: {lesson.title}
-            </h2>
-            <p className="text-xs text-white/40">{lesson.durationMin} min</p>
-          </div>
-          {timeRemaining !== null && (
-            <div
-              className={`text-sm font-mono tabular-nums ${
-                timeRemaining <= 60 ? "text-red-400" : "text-white/60"
-              }`}
-            >
-              {formatTime(timeRemaining)}
-            </div>
-          )}
+    <>
+      <header className="room-heading">
+        <div><p>{getLanguage(lesson?.languageId ?? "")?.name} · Lesson {lesson?.number}</p>
+        <h1>{lesson?.title}</h1></div>
+        <div className="room-details">
+          {explanationLanguage && <span>Explained in {getLanguage(explanationLanguage)?.name}</span>}
+          <span className="clock">{timeRemaining != null ? formatTime(timeRemaining) : lesson?.durationMin + " min"}</span>
         </div>
-      )}
-
-      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        {/* Top on mobile / Left on desktop: Agent avatar */}
-        <div className="flex shrink-0 items-center justify-center py-6 md:flex-1 md:py-0">
+      </header>
+      <div className="session-panels">
+        <div className="tutor-panel">
           <AgentAvatar participant={agentParticipant} status={agentStatus} />
+          <p role="status">{interrupted ? "Tutor interrupted. Your turn." : "Speak naturally. You can interrupt your tutor."}</p>
         </div>
-
-        {/* Bottom on mobile / Right on desktop: Transcript */}
         <TranscriptPanel entries={transcripts.entries} interimText={transcripts.draft?.text} finalizing={transcripts.draft?.finalizing} />
       </div>
-
-      <SessionControls />
+      <SessionControls onLeave={onLeave} />
       <RoomAudioRenderer />
-    </div>
+    </>
   );
 }
