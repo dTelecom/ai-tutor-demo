@@ -62,7 +62,7 @@ export default function SessionPage({ params }: { params: Promise<{ roomName: st
       <div className="classroom">
         <ConnectionStateOverlay />
         <StartAudio className="audio-permission" label="Enable tutor audio" />
-        <TutorSession lessonId={session.lessonId} explanationLanguage={session.explanationLanguage} onLeave={handleLeave} onResult={handleResult} />
+        <TutorSession roomName={roomName} lessonId={session.lessonId} explanationLanguage={session.explanationLanguage} onLeave={handleLeave} onResult={handleResult} />
       </div>
     </LiveKitRoom>
   );

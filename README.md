@@ -52,6 +52,17 @@ The browser requests microphone permission before requesting a paid session. A s
 
 ## Development
 
+### Diagnose a lesson stuck on “Preparing”
+
+Open the browser developer console before joining and keep its log across navigation. On the Docker host run `docker compose logs -f app | grep -F '[Tutor startup]'`. Filter both outputs by the same room name.
+
+1. In the browser, `subscription-check` shows whether the tutor is present and its audio is already subscribed. A later subscription emits `audio-subscribed`. If the SDK reports a failed tutor subscription, `tutor-subscription-failed` includes its track ID and reason code.
+2. The browser logs `client-ready-sent` when its publish call succeeds. A failed attempt logs `client-ready-send-failed` with the attempt count and error type.
+3. In Docker, look for `waiting-for-client-ready`, then `client-ready-accepted` or `client-ready-ignored` with a reason. A worker that exits before accepting readiness logs `stopped-before-client-ready`.
+4. After acceptance, the worker logs `greeting-requested` and the outcome of its speech call. The browser logs `first-tutor-status` when it processes the first status update. Confirm audible playback in the browser.
+
+### Run checks
+
 ```sh
 npm run typecheck
 npm test

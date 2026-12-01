@@ -11,12 +11,14 @@ import type { LessonResult } from "@/lib/types";
 import { initialTranscripts, receiveTranscript } from "@/lib/transcripts";
 import { getLanguage, getLesson } from "@/lib/languages";
 import { markLessonPassed } from "@/lib/progress";
+import { logTutorStartup } from "@/lib/tutor-startup-log";
 import AgentAvatar from "./AgentAvatar";
 import type { AgentStatus } from "./AgentAvatar";
 import TranscriptPanel from "./TranscriptPanel";
 import SessionControls from "./SessionControls";
 
 interface TutorSessionProps {
+  roomName: string;
   explanationLanguage?: string;
   onLeave: () => void;
   onResult: () => void;
@@ -29,7 +31,7 @@ function formatTime(seconds: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
-export default function TutorSession({ lessonId, explanationLanguage, onLeave, onResult }: TutorSessionProps) {
+export default function TutorSession({ roomName, lessonId, explanationLanguage, onLeave, onResult }: TutorSessionProps) {
   const room = useRoomContext();
   const remoteParticipants = useRemoteParticipants();
   const agentParticipant = remoteParticipants.find(
@@ -47,6 +49,7 @@ export default function TutorSession({ lessonId, explanationLanguage, onLeave, o
 
   // Track whether we've already saved the pass result
   const savedResult = useRef(false);
+  const receivedStatus = useRef(false);
 
   const handleData = useCallback(
     (payload: Uint8Array, _participant?: unknown, _kind?: unknown, topic?: string) => {
@@ -58,6 +61,10 @@ export default function TutorSession({ lessonId, explanationLanguage, onLeave, o
         if (topic === "status") {
           const s = msg.status as string;
           if (s === "idle" || s === "preparing" || s === "listening" || s === "thinking" || s === "speaking") {
+            if (!receivedStatus.current) {
+              receivedStatus.current = true;
+              logTutorStartup("browser", roomName, "first-tutor-status", { status: s });
+            }
             if (s === "speaking" || s === "thinking") setInterrupted(false);
             setAgentStatus(s);
           }
@@ -91,7 +98,7 @@ export default function TutorSession({ lessonId, explanationLanguage, onLeave, o
         // ignore malformed data
       }
     },
-    [onResult],
+    [onResult, roomName],
   );
 
   useEffect(() => {
@@ -102,22 +109,37 @@ export default function TutorSession({ lessonId, explanationLanguage, onLeave, o
   }, [room, handleData]);
 
   // Signal the agent that we've subscribed to its audio track.
-  // Retries silently if the Publisher PeerConnection isn't ready yet.
+  // Retry if the Publisher PeerConnection isn't ready yet.
   // Also checks on mount in case TrackSubscribed already fired during connection.
   const sentReady = useRef(false);
+  const readyAttempts = useRef(0);
   useEffect(() => {
     let active = true;
     let pending = false;
     let retryTimer: ReturnType<typeof setTimeout>;
+    const subscribed = !!agentParticipant && [...agentParticipant.audioTracks.values()].some(p => p.isSubscribed);
+    if (!sentReady.current) {
+      logTutorStartup("browser", roomName, "subscription-check", {
+        tutorPresent: !!agentParticipant, audioPublications: agentParticipant?.audioTracks.size ?? 0, subscribed,
+      });
+    }
 
     const sendReady = async () => {
       if (!active || sentReady.current || pending) return;
       pending = true;
+      const attempt = ++readyAttempts.current;
+      if (attempt === 1) logTutorStartup("browser", roomName, "client-ready-sending");
       try {
         const payload = new TextEncoder().encode(JSON.stringify({ ready: true }));
         await room.localParticipant.publishData(payload, DataPacket_Kind.RELIABLE, { topic: "client-ready" });
         sentReady.current = true;
-      } catch {
+        logTutorStartup("browser", roomName, "client-ready-sent", { attempt });
+      } catch (error) {
+        if (attempt === 1 || attempt % 50 === 0) {
+          logTutorStartup("browser", roomName, "client-ready-send-failed", {
+            attempt, errorType: error instanceof Error ? error.name : "unknown",
+          });
+        }
         if (active) retryTimer = setTimeout(sendReady, 200);
       } finally {
         pending = false;
@@ -125,19 +147,29 @@ export default function TutorSession({ lessonId, explanationLanguage, onLeave, o
     };
 
     // The audio subscription can already exist when React mounts this listener.
-    if (agentParticipant && [...agentParticipant.audioTracks.values()].some(publication => publication.isSubscribed)) {
+    if (subscribed) {
       void sendReady();
     }
     const onTrackSubscribed = (track: { kind: string }, _publication: unknown, participant: { identity: string }) => {
-      if (track.kind === Track.Kind.Audio && participant.identity === "tutor-agent") void sendReady();
+      if (track.kind === Track.Kind.Audio && participant.identity === "tutor-agent") {
+        if (!sentReady.current) logTutorStartup("browser", roomName, "audio-subscribed");
+        void sendReady();
+      }
+    };
+    const onSubscriptionFailed = (sid: string, participant: { identity: string }, reason?: number) => {
+      if (!sentReady.current && participant.identity === "tutor-agent") {
+        logTutorStartup("browser", roomName, "tutor-subscription-failed", { trackSid: sid, reason: reason ?? "unknown" });
+      }
     };
     room.on(RoomEvent.TrackSubscribed, onTrackSubscribed);
+    room.on(RoomEvent.TrackSubscriptionFailed, onSubscriptionFailed);
     return () => {
       active = false;
       room.off(RoomEvent.TrackSubscribed, onTrackSubscribed);
+      room.off(RoomEvent.TrackSubscriptionFailed, onSubscriptionFailed);
       clearTimeout(retryTimer);
     };
-  }, [room, agentParticipant]);
+  }, [room, roomName, agentParticipant]);
 
   // Save pass result to progress
   useEffect(() => {

@@ -2,6 +2,7 @@
 import { VoiceAgent } from '@dtelecom/agents-js';
 import { DtelecomSTT, DtelecomTTS, OpenRouterLLM } from '@dtelecom/agents-js/providers';
 import { getLanguage } from '../lib/languages';
+import { logTutorStartup } from '../lib/tutor-startup-log';
 import { TutorSSMLTTS } from './ssml-tts';
 import { tutorLLMSettings, tutorVoices } from './speech-config';
 import { renewSpeechKey } from './speech-keys';
@@ -81,6 +82,13 @@ Preserve the literal [PASS] or [FAIL] result marker in your final assessment.`,
   let joinTimeout: ReturnType<typeof setTimeout> | undefined;
   let stopping = false;
   let greeted = false;
+  let loggedEarlyExit = false;
+  function logEarlyExit() {
+    if (!greeted && !loggedEarlyExit) {
+      loggedEarlyExit = true;
+      logTutorStartup('worker', room, 'stopped-before-client-ready');
+    }
+  }
   let outcome: 'pass' | 'fail' | undefined;
   function clearTimers() {
     clearInterval(timer);
@@ -89,6 +97,7 @@ Preserve the literal [PASS] or [FAIL] result marker in your final assessment.`,
   async function shutdown() {
     if (stopping) return;
     stopping = true;
+    logEarlyExit();
     clearTimers();
     try { await agent.stop(); }
     finally { process.exit(0); }
@@ -138,6 +147,7 @@ Preserve the literal [PASS] or [FAIL] result marker in your final assessment.`,
     void Promise.resolve(publish('lesson-result', { result: 'incomplete', feedback: 'The tutor lost its connection. Please try again.' })).then(shutdown);
   });
   agent.on('disconnected', reason => {
+    logEarlyExit();
     clearTimers();
     if (stopping) return;
     if (reason === 'agent_stopped') process.exit(0);
@@ -154,10 +164,24 @@ Preserve the literal [PASS] or [FAIL] result marker in your final assessment.`,
     identity: 'tutor-agent', name: 'AI Tutor',
   });
   // A grant may be issued even if the student never opens the lesson.
-  joinTimeout = setTimeout(shutdown, 60_000);
+  joinTimeout = setTimeout(() => {
+    logTutorStartup('worker', room, 'client-ready-timeout');
+    void shutdown();
+  }, 60_000);
+  const ignoredReasons = new Set<string>();
   agent.room!.on('dataReceived', (_payload, participant, _kind, topic) => {
-    if (topic !== 'client-ready' || participant?.identity !== learner || greeted || stopping) return;
+    if (topic !== 'client-ready') return;
+    if (participant?.identity !== learner || greeted || stopping) {
+      const reason = !participant ? 'missing-sender' : participant.identity !== learner ? 'unexpected-sender'
+        : stopping ? 'stopping' : 'duplicate';
+      if (!ignoredReasons.has(reason)) {
+        ignoredReasons.add(reason);
+        logTutorStartup('worker', room, 'client-ready-ignored', { reason });
+      }
+      return;
+    }
     greeted = true;
+    logTutorStartup('worker', room, 'client-ready-accepted');
     clearTimeout(joinTimeout);
     const end = Date.now() + lessonDuration * 1_000;
     void publish('timer', { remaining: lessonDuration });
@@ -169,8 +193,18 @@ Preserve the literal [PASS] or [FAIL] result marker in your final assessment.`,
         void Promise.resolve(publish('lesson-result', { result: 'incomplete' })).then(shutdown);
       }
     }, 1_000);
-    void agent.say(greeting).catch(shutdown);
+    logTutorStartup('worker', room, 'greeting-requested');
+    void agent.say(greeting).then(
+      () => logTutorStartup('worker', room, 'greeting-call-resolved'),
+      error => {
+        logTutorStartup('worker', room, 'greeting-call-failed', {
+          errorType: error instanceof Error ? error.name : 'unknown',
+        });
+        return shutdown();
+      },
+    );
   });
+  logTutorStartup('worker', room, 'waiting-for-client-ready');
   process.send?.({ type: 'ready' });
 }
 
