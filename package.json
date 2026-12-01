@@ -12,12 +12,12 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@dtelecom/agents-js": "0.12.1",
+    "@dtelecom/agents-js": "0.12.2",
     "@dtelecom/components-react": "1.0.47",
     "@dtelecom/components-styles": "1.0.28",
     "@dtelecom/livekit-client": "1.13.1",
     "@dtelecom/server-sdk-js": "4.4.1",
-    "@dtelecom/server-sdk-node": "0.4.1",
+    "@dtelecom/server-sdk-node": "0.4.2",
     "@dtelecom/x402-client": "0.7.3",
     "@huggingface/transformers": "^3.8.1",
     "better-sqlite3": "^12.6.2",
